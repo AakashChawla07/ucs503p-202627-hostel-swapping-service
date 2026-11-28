@@ -82,7 +82,8 @@ export function App() {
         path="/student"
         element={
           me ? (
-            me.role === "student" ? <Student key={`${me.mustChangePassword}-${me.profileCompleted}`} me={me} onLogout={logout} onChangePassword={() => setChangingPassword(true)} /> : <Navigate to="/admin" replace />
+            me.role === "student" ? <Student key={`${me.mustChangePassword}-${me.profileCompleted}`} me={me} onLogout={logout} onChangePassword={() => setChangingPassword(true)}
+              onProfileSaved={(saved) => setSession({ state: "in", me: { ...me, ...saved } })} /> : <Navigate to="/admin" replace />
           ) : (
             <Navigate to="/login" replace />
           )

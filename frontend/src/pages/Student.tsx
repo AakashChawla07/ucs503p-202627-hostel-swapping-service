@@ -5,6 +5,7 @@ import { ChainCard } from "../components/ChainCard";
 import { Card, Empty, Pill, Stat } from "../components/ui";
 import { OfferModal } from "../modals/OfferModal";
 import { PreferencesModal } from "../modals/PreferencesModal";
+import { ProfileModal } from "../modals/ProfileModal";
 import type {
   ChainOption, Me, Priority, Proposal, Room, RoommateState, RoomType, StudentRound,
 } from "../types";
@@ -38,9 +39,10 @@ interface Props {
   me: Me;
   onLogout: () => void;
   onChangePassword: () => void;
+  onProfileSaved: (saved: Pick<Me, "name" | "rollNo">) => void;
 }
 
-export function Student({ me, onLogout, onChangePassword }: Props) {
+export function Student({ me, onLogout, onChangePassword, onProfileSaved }: Props) {
   const [room, setRoom] = useState<Room | null>(null);
   const [round, setRound] = useState<StudentRound | null>(null);
   const [priorities, setPriorities] = useState<Priority[]>([]);
@@ -53,6 +55,7 @@ export function Student({ me, onLogout, onChangePassword }: Props) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [showPreferences, setShowPreferences] = useState(false);
+  const [editingProfile, setEditingProfile] = useState(false);
   const [offering, setOffering] = useState<ChainOption | null>(null);
   const [busyProposal, setBusyProposal] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
@@ -207,7 +210,24 @@ export function Student({ me, onLogout, onChangePassword }: Props) {
         </Card>
       ) : null}
 
-      <Card title="Your profile">
+      {editingProfile ? (
+        <ProfileModal
+          onClose={() => setEditingProfile(false)}
+          onSaved={(saved) => {
+            setEditingProfile(false);
+            onProfileSaved(saved);
+          }}
+        />
+      ) : null}
+
+      <Card
+        title="Your profile"
+        right={
+          <button className="btn btn-secondary btn-sm" type="button" onClick={() => setEditingProfile(true)}>
+            Edit profile
+          </button>
+        }
+      >
         <div className="stats" style={{ marginBottom: room ? 12 : 0 }}>
           <Stat label="Name" value={me.name} />
           <Stat label="Roll number" value={me.rollNo} />
