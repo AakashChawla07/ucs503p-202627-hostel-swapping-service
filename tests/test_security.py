@@ -275,3 +275,71 @@ def test_reset_rejects_a_weak_password_without_spending_the_link(monkeypatch):
 def test_reset_tokens_are_stored_hashed():
     token, stored = auth.new_reset_token()
     assert stored != token and stored == auth.hash_reset_token(token)
+
+
+# ---- speed: pools and caches -------------------------------------------
+
+def test_reads_use_an_autocommit_pool_and_writes_do_not(monkeypatch):
+    made = {}
+
+    class FakePool:
+        def __init__(self, dsn, **kw):
+            made[kw["kwargs"]["autocommit"]] = kw
+
+    monkeypatch.setattr(db, "ConnectionPool", FakePool)
+    monkeypatch.setattr(db, "_pools", {})
+    db._read_pool("postgresql://x")
+    db._pool("postgresql://x")
+    assert set(made) == {True, False}
+    assert made[True]["kwargs"]["keepalives"] == 1
+    assert "check" not in made[True]          # no extra round trip per checkout
+
+
+def test_every_read_function_uses_the_read_pool():
+    import inspect
+    for name in ("fetch_student_room", "fetch_student_round_status", "fetch_session_user",
+                 "fetch_student_proposals", "fetch_preferences", "fetch_round_results"):
+        assert "_read_pool(" in inspect.getsource(getattr(db, name)), name
+
+
+def test_functions_that_write_keep_real_transactions():
+    import inspect
+    for name in ("set_password", "replace_preferences", "insert_proposal", "set_enrollment"):
+        source = inspect.getsource(getattr(db, name))
+        assert "_read_pool(" not in source and "commit()" in source, name
+
+
+def test_slow_reads_are_cached_and_a_write_clears_them(monkeypatch):
+    calls = []
+    monkeypatch.setattr(db, "_load_fetch_hostels", lambda cs: calls.append(cs) or [{"id": "1"}])
+    db.clear_cache()
+    db.fetch_hostels("dsn")
+    db.fetch_hostels("dsn")
+    assert len(calls) == 1
+    db.clear_cache()
+    db.fetch_hostels("dsn")
+    assert len(calls) == 2
+
+
+def test_missing_results_are_not_cached(monkeypatch):
+    calls = []
+    monkeypatch.setattr(db, "_load_fetch_round_room_types", lambda cs, r: calls.append(r))
+    db.clear_cache()
+    db.fetch_round_room_types("dsn", "r1")
+    db.fetch_round_room_types("dsn", "r1")
+    assert len(calls) == 2
+
+
+def test_a_session_still_owing_a_profile_is_not_cached(monkeypatch):
+    configured(monkeypatch)
+    rows = iter([
+        {"id": "u", "roll_no": "1", "name": "T", "role": "student",
+         "must_change_password": False, "profile_completed": False},
+        {"id": "u", "roll_no": "1", "name": "T", "role": "student",
+         "must_change_password": False, "profile_completed": True},
+    ])
+    monkeypatch.setattr(db, "fetch_session_user", lambda *_: next(rows))
+    auth.clear_session_cache()
+    client.cookies.set(auth.COOKIE_NAME, "tok2")
+    assert client.get("/api/auth/me").json()["profileCompleted"] is False
+    assert client.get("/api/auth/me").json()["profileCompleted"] is True

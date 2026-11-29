@@ -175,7 +175,12 @@ def current_user(
         _session_cache.pop(session, None)
         raise HTTPException(status_code=401, detail="session expired or invalid")
     user = CurrentUser(**row)
-    _session_cache[session] = (time.monotonic() + SESSION_CACHE_TTL, user)
+    # Only remember an account with nothing left to do. One still owing a
+    # profile or a password change is about to change state on whichever
+    # worker handles that request, and the other worker's cached copy would
+    # keep refusing it until the entry aged out.
+    if (user.profile_completed or user.role != "student") and not user.must_change_password:
+        _session_cache[session] = (time.monotonic() + SESSION_CACHE_TTL, user)
     return user
 
 

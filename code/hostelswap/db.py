@@ -77,25 +77,77 @@ def require_dsn_in_production() -> None:
 
 
 # A fresh connection to the Supabase pooler takes roughly a second just to
-# establish (TLS handshake + auth), and almost every request here used to
-# pay that cost multiple times over (one per query). A small pool of
-# already-open connections, kept warm for the life of the process, turns
-# that into a one-time cost instead of a per-query one. Keyed by DSN so
-# tests that monkeypatch DATABASE_URL don't share a pool across strings.
-_pools: dict[str, ConnectionPool] = {}
+# establish (TLS handshake + auth), so connections are kept open for the life
+# of the process in small pools, keyed by DSN so tests that monkeypatch
+# DATABASE_URL don't share a pool across strings.
+#
+# There are two pools because the database is a network hop away (about
+# 90 ms from the server) and every round trip is felt:
+#   * the write pool uses ordinary transactions: statements are grouped and
+#     ended with commit(), which is what keeps multi-step changes atomic;
+#   * the read pool is autocommit, so a read is ONE round trip. In a
+#     transaction the same read also pays for BEGIN-then-ROLLBACK when the
+#     connection goes back to the pool, about three times the latency.
+# Reads never share a connection with an unfinished write, and every write
+# commits before it returns, so a read always sees the committed state.
+_pools: dict[tuple[str, bool], ConnectionPool] = {}
+
+# Keep idle TCP connections alive through the pooler and any NAT in between,
+# so the first request after a quiet spell does not hit a dead socket.
+_KEEPALIVE = {
+    "keepalives": 1, "keepalives_idle": 30,
+    "keepalives_interval": 10, "keepalives_count": 3,
+}
+
+
+def _make_pool(connection_string: str, autocommit: bool) -> ConnectionPool:
+    key = (connection_string, autocommit)
+    pool = _pools.get(key)
+    if pool is None:
+        # `timeout` makes a saturated pool fail in seconds instead of hanging
+        # a request forever. Connections are recycled before the server's own
+        # idle or lifetime limits can close them under us.
+        pool = ConnectionPool(
+            connection_string, min_size=1, max_size=6, open=True, timeout=10,
+            max_idle=300, max_lifetime=1800,
+            kwargs={**_KEEPALIVE, "autocommit": autocommit},
+        )
+        _pools[key] = pool
+    return pool
 
 
 def _pool(connection_string: str) -> ConnectionPool:
-    pool = _pools.get(connection_string)
-    if pool is None:
-        # `timeout` makes a saturated pool fail in seconds instead of hanging
-        # a request forever; `check` drops connections the server closed.
-        pool = ConnectionPool(
-            connection_string, min_size=1, max_size=10, open=True,
-            timeout=10, check=ConnectionPool.check_connection,
-        )
-        _pools[connection_string] = pool
-    return pool
+    """Pool for anything that writes (explicit transactions)."""
+    return _make_pool(connection_string, autocommit=False)
+
+
+def _read_pool(connection_string: str) -> ConnectionPool:
+    """Pool for read-only queries: one round trip each."""
+    return _make_pool(connection_string, autocommit=True)
+
+
+# Data that changes rarely and that students cannot change themselves is
+# remembered briefly, because each read is a ~90 ms trip to the database.
+# Writes clear it in their own process at once; the other worker's copy
+# ages out within the TTL. Nothing a student edits (enrolment, priorities,
+# their round, their proposals) is cached, so they always read their own
+# writes.
+CACHE_TTL = 15.0
+_cache: dict[tuple, tuple[float, object]] = {}
+
+
+def _cached(key: tuple, load, ttl: float = CACHE_TTL):
+    hit = _cache.get(key)
+    if hit is not None and hit[0] > time.monotonic():
+        return hit[1]
+    value = load()
+    if value is not None:
+        _cache[key] = (time.monotonic() + ttl, value)
+    return value
+
+
+def clear_cache() -> None:
+    _cache.clear()
 
 
 def _value(criterion: Criterion, raw: str):
@@ -122,7 +174,7 @@ def load_pool(connection_string: str, hostel: str = "A") -> SwapPool:
     """Build a pool from the students currently living in `hostel`."""
     started = time.perf_counter()
     log.info("connecting to postgres at %s", _host(connection_string))
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select r.id, h.code, r.room_no, r.floor, r.direction,
@@ -210,7 +262,7 @@ def describe(connection_string: str) -> list[dict]:
 
     Used to show the real schema rather than a diagram of one.
     """
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select table_name, column_name, data_type, is_nullable
@@ -242,7 +294,7 @@ def describe(connection_string: str) -> list[dict]:
 
 def fetch_student_credentials(connection_string: str, identifier: str) -> dict | None:
     """Look a student up by roll number or email, for login."""
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select id, roll_no, name, role, password_hash, must_change_password,
@@ -281,7 +333,7 @@ def delete_session(connection_string: str, token: str) -> None:
 
 
 def fetch_session_user(connection_string: str, token: str) -> dict | None:
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select s.id, s.roll_no, s.name, s.role, s.must_change_password,
@@ -306,7 +358,7 @@ class ProfileConflict(ValueError):
 
 
 def fetch_profile(connection_string: str, student_id: str) -> dict | None:
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             "select name, roll_no, email, profile_completed from students where id = %s",
             (student_id,),
@@ -338,7 +390,7 @@ def update_profile(
 
 
 def fetch_student_by_email(connection_string: str, email: str) -> dict | None:
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             "select id, name, email from students where lower(email) = lower(%s)", (email,)
         )
@@ -399,7 +451,7 @@ def set_password(
 
 
 def fetch_student_id_by_roll(connection_string: str, roll_no: str) -> dict | None:
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute("select id, roll_no, name from students where roll_no = %s", (roll_no,))
         row = cur.fetchone()
     return {"id": str(row[0]), "roll_no": row[1], "name": row[2]} if row else None
@@ -408,7 +460,7 @@ def fetch_student_id_by_roll(connection_string: str, roll_no: str) -> dict | Non
 def hostel_exists(connection_string: str, hostel_id: str) -> bool:
     """False for an unknown id and for text that is not a uuid at all."""
     try:
-        with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+        with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
             cur.execute("select 1 from hostels where id = %s", (hostel_id,))
             return cur.fetchone() is not None
     except psycopg.errors.InvalidTextRepresentation:
@@ -436,39 +488,31 @@ def record_audit(
 # --------------------------------------------------------------------------
 
 def fetch_student_room(connection_string: str, student_id: str) -> dict | None:
-    """The room a student currently occupies, plus their hostel's id."""
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    """The room a student currently occupies, their hostel's id, and who
+    shares the room: one query, because each costs a network round trip."""
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select h.id, h.code, h.name, r.room_no, r.floor, r.direction,
-                   r.washroom_type, r.room_type, b.label
+                   r.washroom_type, r.room_type, b.label,
+                   (select coalesce(json_agg(json_build_object('name', s.name, 'rollNo', s.roll_no)
+                                             order by s.name), '[]'::json)
+                    from bed_slots ob
+                    join current_allocations oc on oc.slot_id = ob.id
+                    join students s on s.id = oc.student_id
+                    where ob.room_id = r.id and oc.student_id <> %(sid)s) as roommates
             from current_allocations c
             join bed_slots b on b.id = c.slot_id
             join rooms r on r.id = b.room_id
             join hostels h on h.id = r.hostel_id
-            where c.student_id = %s
+            where c.student_id = %(sid)s
             """,
-            (student_id,),
+            {"sid": student_id},
         )
         row = cur.fetchone()
     if row is None:
         return None
-    hostel_id, code, name, room_no, floor, direction, washroom, room_type, label = row
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
-        cur.execute(
-            """
-            select s.name, s.roll_no
-            from current_allocations me
-            join bed_slots mb on mb.id = me.slot_id
-            join bed_slots ob on ob.room_id = mb.room_id
-            join current_allocations oc on oc.slot_id = ob.id
-            join students s on s.id = oc.student_id
-            where me.student_id = %s and oc.student_id <> %s
-            order by s.name
-            """,
-            (student_id, student_id),
-        )
-        roommates = [{"name": n, "rollNo": r} for n, r in cur.fetchall()]
+    hostel_id, code, name, room_no, floor, direction, washroom, room_type, label, roommates = row
     return {
         "hostelId": str(hostel_id), "hostel": code, "hostelName": name,
         "room": f"{code}-{room_no}", "floor": floor, "direction": direction,
@@ -484,7 +528,7 @@ def fetch_student_round_status(connection_string: str, student_id: str) -> dict 
     One round trip instead of three (room -> hostel's active round ->
     enrollment flag), via CTEs doing the same lookups server-side.
     """
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             with my_hostel as (
@@ -539,18 +583,22 @@ def fetch_student_round_status(connection_string: str, student_id: str) -> dict 
 # Hostels
 # --------------------------------------------------------------------------
 
-def fetch_hostels(connection_string: str) -> list[dict]:
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+def _load_fetch_hostels(connection_string: str) -> list[dict]:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute("select id, code, name from hostels order by code")
         return [{"id": str(hid), "code": code, "name": name} for hid, code, name in cur.fetchall()]
+
+
+def fetch_hostels(connection_string: str):
+    return _cached(("hostels", connection_string), lambda: _load_fetch_hostels(connection_string))
 
 
 # --------------------------------------------------------------------------
 # Room-type catalog
 # --------------------------------------------------------------------------
 
-def fetch_room_type_catalog(connection_string: str, hostel_id: str) -> list[dict]:
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+def _load_fetch_room_type_catalog(connection_string: str, hostel_id: str) -> list[dict]:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select room_type, quantity from hostel_room_type_inventory
@@ -561,10 +609,14 @@ def fetch_room_type_catalog(connection_string: str, hostel_id: str) -> list[dict
         return [{"roomType": rt, "quantity": qty} for rt, qty in cur.fetchall()]
 
 
-def fetch_round_room_types(connection_string: str, round_id: str) -> list[dict] | None:
+def fetch_room_type_catalog(connection_string: str, hostel_id: str):
+    return _cached(("catalog", connection_string, hostel_id), lambda: _load_fetch_room_type_catalog(connection_string, hostel_id))
+
+
+def _load_fetch_round_room_types(connection_string: str, round_id: str) -> list[dict] | None:
     """The catalog for the hostel a round belongs to, without looking the
     round up first. None means there is no such round."""
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select i.room_type, i.quantity
@@ -580,6 +632,10 @@ def fetch_round_room_types(connection_string: str, round_id: str) -> list[dict] 
     return [{"roomType": rt, "quantity": qty} for rt, qty in rows if rt is not None]
 
 
+def fetch_round_room_types(connection_string: str, round_id: str):
+    return _cached(("round-types", connection_string, round_id), lambda: _load_fetch_round_room_types(connection_string, round_id))
+
+
 def upsert_room_type_quantity(
     connection_string: str, hostel_id: str, room_type: str, quantity: int
 ) -> None:
@@ -593,6 +649,7 @@ def upsert_room_type_quantity(
             (hostel_id, room_type, quantity),
         )
         conn.commit()
+    clear_cache()
 
 
 # --------------------------------------------------------------------------
@@ -622,7 +679,7 @@ def set_round_status(connection_string: str, round_id: str, status: str, **times
 
 
 def fetch_round(connection_string: str, round_id: str) -> dict | None:
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             "select id, hostel_id, status from swap_rounds where id = %s", (round_id,)
         )
@@ -640,7 +697,7 @@ def fetch_active_round_for_hostel(connection_string: str, hostel_id: str) -> dic
     resolving to the round whose results and offers they should be looking
     at, not just the ones still accepting registration.
     """
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select id, status from swap_rounds
@@ -675,7 +732,7 @@ def set_enrollment(connection_string: str, round_id: str, student_id: str, enrol
 
 
 def fetch_enrollment(connection_string: str, round_id: str, student_id: str) -> bool:
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             "select enrolled from round_enrollments where round_id = %s and student_id = %s",
             (round_id, student_id),
@@ -816,7 +873,7 @@ def fetch_roommate_state(connection_string: str, round_id: str, student_id: str)
     """Both sides of the pairing for one student: the ask they have made,
     and the asks waiting on them -- the notifications the student page
     shows. One query; the two halves are independent."""
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select
@@ -851,7 +908,7 @@ def fetch_roommate_state(connection_string: str, round_id: str, student_id: str)
 
 
 def fetch_preferences(connection_string: str, student_id: str, round_id: str) -> list[dict]:
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select p.criterion, p.value, p.weight, p.hard
@@ -883,7 +940,7 @@ class RoundPool:
 
 def load_round_pool(connection_string: str, round_id: str) -> RoundPool:
     started = time.perf_counter()
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute("select hostel_id from swap_rounds where id = %s", (round_id,))
         row = cur.fetchone()
         if row is None:
@@ -1017,7 +1074,7 @@ def fetch_round_results(connection_string: str, round_id: str) -> dict | None:
     itself. `left join` on the options so a round with none still
     returns its status rather than nothing.
     """
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select r.status,
@@ -1077,7 +1134,7 @@ def fetch_round_results(connection_string: str, round_id: str) -> dict | None:
 
 def fetch_chain_options(connection_string: str, round_id: str) -> list[dict]:
     """All persisted chain options for a round, grouped by (option_kind, chain_no)."""
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select o.option_kind, o.chain_no, s.id, s.roll_no, s.name,
@@ -1169,7 +1226,7 @@ def _fetch_proposals_bulk(connection_string: str, proposal_ids: list[str]) -> li
     instead of two round trips *per proposal* (the loop this replaced)."""
     if not proposal_ids:
         return []
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select id, round_id, status, expires_at, settled_at
@@ -1215,7 +1272,7 @@ def fetch_proposal(connection_string: str, proposal_id: str) -> dict | None:
 
 
 def fetch_student_proposals(connection_string: str, student_id: str) -> list[dict]:
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select distinct m.proposal_id from swap_chain_members m
@@ -1316,7 +1373,7 @@ def fetch_round_summary(connection_string: str, round_id: str) -> dict | None:
     Enrolment and priorities are what the round has to work with;
     options and proposals are what it produced.
     """
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             select
@@ -1352,7 +1409,7 @@ def fetch_round_summary(connection_string: str, round_id: str) -> dict | None:
 
 def fetch_round_proposals(connection_string: str, round_id: str) -> list[dict]:
     """Every proposal for a round with its members' approval status, for admins."""
-    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+    with _read_pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             "select id from swap_proposals where round_id = %s order by created_at", (round_id,)
         )
