@@ -136,6 +136,15 @@ main.admin { max-width: 1180px; }
   overflow: hidden;
   margin-bottom: 16px;
 }
+/* Exactly three boxes to a row, each stretched to fill its share. */
+.stats.stats-3 { grid-template-columns: repeat(3, 1fr); }
+.stats-3 .stat { padding: 20px 24px; min-width: 0; }
+.stats-3 .stat .value { font-size: 30px; line-height: 1.2; overflow-wrap: anywhere; }
+.stats-3 .stat .note { font-size: 14px; }
+@media (max-width: 560px) {
+  .stats-3 .stat { padding: 14px 14px; }
+  .stats-3 .stat .value { font-size: 22px; }
+}
 .stat { background: var(--surface); padding: 14px 16px; }
 .stat .label {
   font-size: 11px; font-weight: 600; letter-spacing: .08em;

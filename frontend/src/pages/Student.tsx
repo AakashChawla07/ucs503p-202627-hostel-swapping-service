@@ -228,13 +228,13 @@ export function Student({ me, onLogout, onChangePassword, onProfileSaved }: Prop
           </button>
         }
       >
-        <div className="stats" style={{ marginBottom: room ? 12 : 0 }}>
+        <div className={room ? "stats stats-3" : "stats"} style={{ marginBottom: room ? 12 : 0 }}>
           <Stat label="Name" value={me.name} />
           <Stat label="Roll number" value={me.rollNo} />
           {room ? <Stat label="Hostel" value={room.hostelName} /> : null}
         </div>
         {room ? (
-          <div className="stats" style={{ marginBottom: 0 }}>
+          <div className="stats stats-3" style={{ marginBottom: 0 }}>
             <Stat label="Room" value={room.room} note={`Bed ${room.bed}`} />
             <Stat label="Floor" value={room.floor} />
             <Stat label="Side" value={room.direction} />
